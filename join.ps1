@@ -1,5 +1,5 @@
 # sg_admin: join this Windows machine to the Sport & Gadgets tailnet as a staff machine (tag:sg-staff)
-# and open SSH/RDP to the tailnet only. Run in an elevated PowerShell (Win+X -> Terminal (Admin)):
+# and open SSH/RDP to the tailnet only. Run in an elevated PowerShell (Win+X -> Windows PowerShell (Admin) on Win10, Terminal (Admin) on Win11):
 #   irm https://raw.githubusercontent.com/strapiserver/sg_admin-releases/main/join.ps1 | iex
 # Without a key it shows a QR code / login link: open it on the admin phone signed in as the tailnet admin.
 # With a key: $env:SG_TS_KEY='tskey-auth-...'; irm ... | iex
@@ -19,7 +19,7 @@ function Install-SgJoin {
 
     $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        Write-Host 'Нужен PowerShell от администратора: Win+X -> Терминал (администратор).' -ForegroundColor Red
+        Write-Host 'Нужен PowerShell от администратора: Win+X -> Windows PowerShell (администратор) / Терминал (администратор).' -ForegroundColor Red
         return
     }
     $dir = "$env:ProgramData\sg_admin"
