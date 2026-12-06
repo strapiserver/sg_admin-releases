@@ -12,7 +12,8 @@ function Install-SgJoin {
 
     # Public keys allowed to SSH in (admin side). Public, safe to publish.
     $adminKeys = @(
-        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5EXpoXq++vq4r0jPAZxf/1GqM8hN6VP8cK/d33s0m8 arthurs-macbook-air'
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5EXpoXq++vq4r0jPAZxf/1GqM8hN6VP8cK/d33s0m8 arthurs-macbook-air',
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6Z+U75WFmcOnB4j19UJ+xbEWTjai4HNKYOAqHkhIzn sg-admin-red'
     )
 
     function Say($t) { Write-Host "==> $t" -ForegroundColor Cyan }
