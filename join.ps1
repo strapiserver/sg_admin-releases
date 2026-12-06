@@ -1,0 +1,112 @@
+# sg_admin: join this Windows machine to the Sport & Gadgets tailnet as a staff machine (tag:sg-staff)
+# and open SSH/RDP to the tailnet only. Run in an elevated PowerShell (Win+X -> Terminal (Admin)):
+#   irm https://raw.githubusercontent.com/strapiserver/sg_admin-releases/main/join.ps1 | iex
+# Without a key it shows a QR code / login link: open it on the admin phone signed in as the tailnet admin.
+# With a key: $env:SG_TS_KEY='tskey-auth-...'; irm ... | iex
+# Optional: $env:SG_NAME='sg-anna' (tailnet machine name). Log: C:\ProgramData\sg_admin\join.log
+
+function Install-SgJoin {
+    $ErrorActionPreference = 'Stop'
+    $ProgressPreference = 'SilentlyContinue'   # the PS 5.1 progress bar makes downloads 10x slower
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    # Public keys allowed to SSH in (admin side). Public, safe to publish.
+    $adminKeys = @(
+        'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5EXpoXq++vq4r0jPAZxf/1GqM8hN6VP8cK/d33s0m8 arthurs-macbook-air'
+    )
+
+    function Say($t) { Write-Host "==> $t" -ForegroundColor Cyan }
+
+    $me = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Write-Host 'Нужен PowerShell от администратора: Win+X -> Терминал (администратор).' -ForegroundColor Red
+        return
+    }
+    $dir = "$env:ProgramData\sg_admin"
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    Start-Transcript -Path "$dir\join.log" -Append | Out-Null
+    try {
+        # --- machine name in the tailnet ---
+        $name = $env:SG_NAME
+        if (-not $name) {
+            $name = Read-Host "Имя машины в tailnet, латиницей (Enter = sg-$($env:COMPUTERNAME.ToLower()))"
+            if (-not $name) { $name = "sg-$($env:COMPUTERNAME)" }
+        }
+        $name = ($name.ToLower() -replace '[^a-z0-9-]', '-').Trim('-')
+
+        # --- Tailscale ---
+        $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+        if (-not (Test-Path $ts)) {
+            $arch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'arm64' } else { 'amd64' }
+            $msi = "$env:TEMP\tailscale-setup.msi"
+            Say "Скачиваю Tailscale ($arch)"
+            Invoke-WebRequest "https://pkgs.tailscale.com/stable/tailscale-setup-latest-$arch.msi" -OutFile $msi -UseBasicParsing
+            Say 'Ставлю Tailscale'
+            $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /norestart TS_UNATTENDEDMODE=always TS_INSTALLUPDATES=always"
+            if ($p.ExitCode -notin 0, 3010) { throw "msiexec вернул $($p.ExitCode)" }
+        }
+        for ($i = 0; $i -lt 60 -and (Get-Service Tailscale -ErrorAction SilentlyContinue).Status -ne 'Running'; $i++) { Start-Sleep 1 }
+
+        # native tools write to stderr; under 'Stop' Windows PowerShell 5.1 would treat that as a fatal error
+        $ErrorActionPreference = 'Continue'
+        $state = $null
+        try { $state = (& $ts status --json 2>$null | Out-String | ConvertFrom-Json) } catch { }
+        if ($state -and $state.BackendState -eq 'Running') {
+            Say "Tailscale уже подключён: $($state.CurrentTailnet.Name), $($state.Self.HostName). Пропускаю вход."
+        } else {
+            $upArgs = @('up', '--unattended', '--advertise-tags=tag:sg-staff', "--hostname=$name")
+            if ($env:SG_TS_KEY) {
+                $upArgs += "--auth-key=$env:SG_TS_KEY"
+                Say 'Подключаю по ключу'
+            } else {
+                $upArgs += '--qr'
+                Say 'Отсканируй QR телефоном (или открой ссылку) и войди админом tailnet. Жду...'
+            }
+            & $ts @upArgs
+            if ($LASTEXITCODE -ne 0) { throw "tailscale up вернул $LASTEXITCODE" }
+        }
+        $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+        $ErrorActionPreference = 'Stop'
+
+        # --- OpenSSH Server, tailnet only ---
+        $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
+        if ($cap.State -ne 'Installed') {
+            Say 'Ставлю OpenSSH Server (через Windows Update, 1-5 минут)'
+            Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+        }
+        Set-Service sshd -StartupType Automatic
+        Start-Service sshd
+        New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
+            -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-Null
+        $akf = "$env:ProgramData\ssh\administrators_authorized_keys"
+        Set-Content -Path $akf -Value $adminKeys -Encoding ascii
+        icacls.exe $akf /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
+        # the rule Windows creates allows any address: narrow it to the tailnet
+        Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue |
+            Set-NetFirewallRule -RemoteAddress 100.64.0.0/10
+        if (-not (Get-NetFirewallRule -Name 'sg-ssh-tailnet' -ErrorAction SilentlyContinue)) {
+            New-NetFirewallRule -Name 'sg-ssh-tailnet' -DisplayName 'sg_admin SSH (tailnet only)' -Direction Inbound `
+                -Protocol TCP -LocalPort 22 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+        }
+
+        # --- Remote Desktop, tailnet only (not on Home editions) ---
+        $os = (Get-CimInstance Win32_OperatingSystem).Caption
+        if ($os -notmatch 'Home') {
+            Set-ItemProperty 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name fDenyTSConnections -Value 0
+            if (-not (Get-NetFirewallRule -Name 'sg-rdp-tailnet' -ErrorAction SilentlyContinue)) {
+                New-NetFirewallRule -Name 'sg-rdp-tailnet' -DisplayName 'sg_admin RDP (tailnet only)' -Direction Inbound `
+                    -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+            }
+        }
+
+        Write-Host ''
+        Write-Host "Готово: $name  $ip  ($os)" -ForegroundColor Green
+        Write-Host "SSH: ssh $($env:USERNAME)@$ip    RDP: ${ip}:3389" -ForegroundColor Green
+    } catch {
+        Write-Host "Ошибка: $_" -ForegroundColor Red
+        Write-Host "Лог: $dir\join.log" -ForegroundColor Red
+    } finally {
+        Stop-Transcript | Out-Null
+    }
+}
+Install-SgJoin
