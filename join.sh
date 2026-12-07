@@ -37,37 +37,45 @@ name="$(printf '%s' "$name" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s
 
 say "Нужен пароль администратора (один раз)"
 sudo -v <"$TTY" || die "sudo не получил пароль"
+( while kill -0 $$ 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) >/dev/null 2>&1 &
+KA=$!; trap 'kill $KA 2>/dev/null' EXIT   # keep sudo alive while the QR is being scanned
 
 # --- Tailscale (standalone app: no App Store, no Apple ID) ---
 APP=/Applications/Tailscale.app
 TS="$APP/Contents/MacOS/Tailscale"
 if [ ! -x "$TS" ]; then
   say "Скачиваю Tailscale"
-  pkg="$(mktemp "${TMPDIR:-/tmp}/tailscale.XXXXXX")"
+  tmpd="$(mktemp -d "${TMPDIR:-/tmp}/sg_admin.XXXXXX")" || die "не создалась временная папка"
+  pkg="$tmpd/Tailscale.pkg"   # installer rejects files without the .pkg extension
   curl -fSL --progress-bar -o "$pkg" https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg || die "не скачался Tailscale"
+  pkgutil --check-signature "$pkg" 2>/dev/null | grep -q 'Tailscale Inc. (W5364U7YZB)' || die "пакет Tailscale без подписи Tailscale Inc., не ставлю"
   say "Ставлю Tailscale"
   if ! sudo installer -pkg "$pkg" -target / ; then
     warn "Последние строки /var/log/install.log:"
     grep -iE 'error|fail|tailscale' /var/log/install.log 2>/dev/null | tail -15
     die "installer не справился (macOS $(sw_vers -productVersion), $(uname -m))"
   fi
-  rm -f "$pkg"
+  rm -rf "$tmpd"
 fi
 open -a Tailscale
 
-status() { "$TS" status --json 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null; }
+jfield() { "$TS" status --json 2>/dev/null | sed -n "s/^ *\"$1\": *\"\([^\"]*\)\".*/\1/p" | head -1; }
+status() { jfield BackendState; }
 
 st="$(status)"
 if [ "$st" = Running ]; then
-  say "Tailscale уже подключён, пропускаю вход"
+  say "Tailscale уже подключён (сеть: $(jfield Name)), пропускаю вход"
 else
-  warn "Если macOS спросит про системное расширение / VPN-конфигурацию: нажми «Разрешить»"
-  warn "(Системные настройки -> Конфиденциальность и безопасность -> «Разрешить» внизу). Жду до 3 минут."
-  for _ in $(seq 1 90); do
-    st="$(status)"; case "$st" in NeedsLogin|Stopped|Running|Starting) break ;; esac; sleep 2
+  warn "Открылось окно Tailscale: пройди его кнопками (Continue / Install / Allow)."
+  warn "Когда macOS спросит про VPN-конфигурацию или системное расширение: «Разрешить»"
+  warn "(если окна нет: Системные настройки -> Конфиденциальность и безопасность -> «Разрешить» внизу)."
+  warn "Входить в Tailscale в его окне НЕ нужно, вход будет по QR ниже. Жду до 5 минут."
+  ok=no
+  for _ in $(seq 1 150); do
+    st="$(status)"; case "$st" in NeedsLogin|Stopped|Running|Starting) ok=yes; break ;; esac; sleep 2
   done
-  [ -n "$st" ] || die "Tailscale не запустился: разреши расширение в Системных настройках и запусти скрипт ещё раз"
-  up=(up --unattended --advertise-tags=tag:sg-staff "--hostname=$name")
+  [ "$ok" = yes ] || die "Tailscale не готов (состояние: ${st:-нет ответа}). Разреши VPN/расширение и запусти команду ещё раз"
+  up=(up --advertise-tags=tag:sg-staff "--hostname=$name")   # --unattended is Windows-only
   if [ -n "${SG_TS_KEY:-}" ]; then
     up+=("--auth-key=$SG_TS_KEY"); say "Подключаю по ключу"
   else
@@ -97,6 +105,7 @@ if nc -z 127.0.0.1 22 2>/dev/null; then
   sshok=yes
 else
   sshok=no
+  open "x-apple.systempreferences:com.apple.Sharing-Settings.extension" 2>/dev/null || true
   warn "SSH не включился сам. Включи вручную: Системные настройки -> Основные -> Общий доступ -> «Удалённый вход» (Remote Login) -> вкл."
 fi
 
