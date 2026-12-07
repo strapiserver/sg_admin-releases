@@ -26,3 +26,21 @@ curl -fsSL https://raw.githubusercontent.com/strapiserver/sg_admin-releases/main
 Скрипт спросит имя машины, поставит Tailscale, покажет QR-код (скан телефоном, вход админом tailnet) и включит
 SSH только по ключам админов. Один ручной клик: разрешить системное расширение/VPN в Системных настройках.
 С ключом: `SG_TS_KEY=tskey-auth-... bash join.sh`. Лог: `~/Library/Logs/sg_admin-join.log`.
+
+## Новый Mac с нуля (по шагам)
+
+1. Войти в macOS пользователем-админом, открыть Terminal (Cmd+Пробел → «Терминал»).
+2. Tailscale + SSH (команда выше). Разрешить расширение/VPN, отсканировать QR.
+3. SG Admin (через curl, не через браузер: приложение не нотаризовано, скачанный браузером файл macOS заблокирует):
+
+```bash
+curl -fsSL https://github.com/strapiserver/sg_admin-releases/releases/latest/download/SG.Admin_universal.app.tar.gz | tar xz -C /Applications && open "/Applications/SG Admin.app"
+```
+
+4. Claude Code:
+
+```bash
+curl -fsSL https://claude.ai/install.sh | bash
+```
+
+5. Ключи кладёт админ со своей машины: `admin/push-keys.sh <ssh-host>`.
