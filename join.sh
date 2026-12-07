@@ -25,6 +25,24 @@ osmaj="$(sw_vers -productVersion | cut -d. -f1)"
 [ "$osmaj" -ge 11 ] || die "Tailscale требует macOS 11 или новее, здесь $(sw_vers -productVersion)"
 TTY=/dev/tty
 
+mkqr() { # $1 = text, $2 = output PNG; built-in CoreImage via JXA: no python, nothing leaves the Mac
+  osascript -l JavaScript - "$1" "$2" >/dev/null <<'JS'
+ObjC.import('CoreImage'); ObjC.import('AppKit'); ObjC.import('CoreGraphics');
+function run(argv) {
+  var f = $.CIFilter.filterWithName('CIQRCodeGenerator');
+  f.setValueForKey($(argv[0]).dataUsingEncoding($.NSUTF8StringEncoding), 'inputMessage');
+  f.setValueForKey($('M'), 'inputCorrectionLevel');
+  var qr = f.outputImage, n = qr.extent.size.width, k = Math.max(8, Math.floor(600 / n)), pad = 4 * k;
+  var big = qr.imageByApplyingTransform($.CGAffineTransformMakeScale(k, k));
+  var side = n * k + 2 * pad;
+  var bg = $.CIImage.imageWithColor($.CIColor.colorWithRedGreenBlue(1, 1, 1)).imageByCroppingToRect($.CGRectMake(-pad, -pad, side, side));
+  var rep = $.NSBitmapImageRep.alloc.initWithCIImage(big.imageByCompositingOverImage(bg));
+  var png = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $());
+  if (!png.writeToFileAtomically(argv[1], true)) throw new Error('write failed');
+}
+JS
+}
+
 # --- machine name in the tailnet ---
 name="${SG_NAME:-}"
 if [ -z "$name" ]; then
@@ -78,10 +96,36 @@ else
   up=(up --advertise-tags=tag:sg-staff "--hostname=$name")   # --unattended is Windows-only
   if [ -n "${SG_TS_KEY:-}" ]; then
     up+=("--auth-key=$SG_TS_KEY"); say "Подключаю по ключу"
+    "$TS" "${up[@]}" || die "tailscale up не прошёл"
   else
-    up+=(--qr); say "Отсканируй QR телефоном (или открой ссылку) и войди админом tailnet. Жду..."
+    # The text QR in Terminal is often unreadable: catch the login URL and show it as a PNG in Preview.
+    qdir="$(mktemp -d "${TMPDIR:-/tmp}/sg_qr.XXXXXX")" || die "не создалась временная папка"
+    "$TS" "${up[@]}" >"$qdir/up.log" 2>&1 &
+    uppid=$!
+    url=""
+    for _ in $(seq 1 60); do
+      url="$(grep -Eo 'https://login\.tailscale\.com/[A-Za-z0-9/._?=&-]+' "$qdir/up.log" | head -1)"
+      [ -n "$url" ] && break
+      kill -0 "$uppid" 2>/dev/null || break
+      sleep 1
+    done
+    if [ -n "$url" ]; then
+      if mkqr "$url" "$qdir/tailscale-login.png" && open -a Preview "$qdir/tailscale-login.png"; then
+        say "QR открыт картинкой в Просмотре: отсканируй телефоном и войди админом tailnet"
+      else
+        warn "Картинку QR сделать не удалось: открываю ссылку в браузере, войди там админом tailnet"
+        open "$url" 2>/dev/null || true
+      fi
+      say "Или открой ссылку: $url"
+      say "Жду входа..."
+    else
+      cat "$qdir/up.log"
+    fi
+    wait "$uppid"; rc=$?
+    osascript -e 'tell application "Preview" to close (every window whose name contains "tailscale-login")' >/dev/null 2>&1 || true
+    [ "$rc" -eq 0 ] || { [ -n "$url" ] && cat "$qdir/up.log"; die "tailscale up не прошёл"; }
+    rm -rf "$qdir"
   fi
-  "$TS" "${up[@]}" || die "tailscale up не прошёл"
 fi
 ip="$("$TS" ip -4 2>/dev/null | head -1)"
 
