@@ -8,7 +8,8 @@
 set -u
 
 ADMIN_KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5EXpoXq++vq4r0jPAZxf/1GqM8hN6VP8cK/d33s0m8 arthurs-macbook-air
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6Z+U75WFmcOnB4j19UJ+xbEWTjai4HNKYOAqHkhIzn sg-admin-red'
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6Z+U75WFmcOnB4j19UJ+xbEWTjai4HNKYOAqHkhIzn sg-admin-red
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIP2juMgCJoRyUnSXRKJ6D9RQfpGfNMXSGhGTzzfQWqgJ sg-admin-msi'
 
 LOG="$HOME/Library/Logs/sg_admin-join.log"
 mkdir -p "$(dirname "$LOG")"
