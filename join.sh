@@ -1,0 +1,98 @@
+#!/bin/bash
+# sg_admin: join this Mac to the Sport & Gadgets tailnet as a staff machine (tag:sg-staff)
+# and enable key-only SSH for the admins. Run in Terminal as a normal admin user (it asks for the password once):
+#   curl -fsSL https://raw.githubusercontent.com/strapiserver/sg_admin-releases/main/join.sh | bash
+# Without a key it shows a QR code / login link: open it on the admin phone signed in as the tailnet admin.
+# With a key: SG_TS_KEY=tskey-auth-... bash join.sh     Optional: SG_NAME=sg-anna (tailnet machine name)
+# Log: ~/Library/Logs/sg_admin-join.log
+set -u
+
+ADMIN_KEYS='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII5EXpoXq++vq4r0jPAZxf/1GqM8hN6VP8cK/d33s0m8 arthurs-macbook-air
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIK6Z+U75WFmcOnB4j19UJ+xbEWTjai4HNKYOAqHkhIzn sg-admin-red'
+
+LOG="$HOME/Library/Logs/sg_admin-join.log"
+mkdir -p "$(dirname "$LOG")"
+exec > >(tee -a "$LOG") 2>&1
+
+say()  { printf '\033[36m==> %s\033[0m\n' "$*"; }
+warn() { printf '\033[33m!!  %s\033[0m\n' "$*"; }
+die()  { printf '\033[31mОшибка: %s\033[0m\nЛог: %s\n' "$*" "$LOG"; exit 1; }
+
+[ "$(uname -s)" = Darwin ] || die "скрипт только для macOS"
+[ "$(id -u)" -ne 0 ] || die "запусти от обычного пользователя-админа, не через sudo"
+TTY=/dev/tty
+
+# --- machine name in the tailnet ---
+name="${SG_NAME:-}"
+if [ -z "$name" ]; then
+  def="sg-$(scutil --get LocalHostName 2>/dev/null || hostname -s)"
+  printf 'Имя машины в tailnet, латиницей (Enter = %s): ' "$def" >"$TTY"
+  read -r name <"$TTY" || true
+  [ -n "$name" ] || name="$def"
+fi
+name="$(printf '%s' "$name" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//')"
+
+say "Нужен пароль администратора (один раз)"
+sudo -v <"$TTY" || die "sudo не получил пароль"
+
+# --- Tailscale (standalone app: no App Store, no Apple ID) ---
+APP=/Applications/Tailscale.app
+TS="$APP/Contents/MacOS/Tailscale"
+if [ ! -x "$TS" ]; then
+  say "Скачиваю Tailscale"
+  pkg="$(mktemp "${TMPDIR:-/tmp}/tailscale.XXXXXX")"
+  curl -fSL --progress-bar -o "$pkg" https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg || die "не скачался Tailscale"
+  say "Ставлю Tailscale"
+  sudo installer -pkg "$pkg" -target / >/dev/null || die "installer не справился"
+  rm -f "$pkg"
+fi
+open -a Tailscale
+
+status() { "$TS" status --json 2>/dev/null | python3 -c 'import sys,json;print(json.load(sys.stdin).get("BackendState",""))' 2>/dev/null; }
+
+st="$(status)"
+if [ "$st" = Running ]; then
+  say "Tailscale уже подключён, пропускаю вход"
+else
+  warn "Если macOS спросит про системное расширение / VPN-конфигурацию: нажми «Разрешить»"
+  warn "(Системные настройки -> Конфиденциальность и безопасность -> «Разрешить» внизу). Жду до 3 минут."
+  for _ in $(seq 1 90); do
+    st="$(status)"; case "$st" in NeedsLogin|Stopped|Running|Starting) break ;; esac; sleep 2
+  done
+  [ -n "$st" ] || die "Tailscale не запустился: разреши расширение в Системных настройках и запусти скрипт ещё раз"
+  up=(up --unattended --advertise-tags=tag:sg-staff "--hostname=$name")
+  if [ -n "${SG_TS_KEY:-}" ]; then
+    up+=("--auth-key=$SG_TS_KEY"); say "Подключаю по ключу"
+  else
+    up+=(--qr); say "Отсканируй QR телефоном (или открой ссылку) и войди админом tailnet. Жду..."
+  fi
+  "$TS" "${up[@]}" || die "tailscale up не прошёл"
+fi
+ip="$("$TS" ip -4 2>/dev/null | head -1)"
+
+# --- SSH: admin keys, key-only login ---
+say "Настраиваю SSH"
+mkdir -p "$HOME/.ssh"; chmod 700 "$HOME/.ssh"
+touch "$HOME/.ssh/authorized_keys"; chmod 600 "$HOME/.ssh/authorized_keys"
+printf '%s\n' "$ADMIN_KEYS" | while IFS= read -r k; do
+  grep -qF "$k" "$HOME/.ssh/authorized_keys" || printf '%s\n' "$k" >>"$HOME/.ssh/authorized_keys"
+done
+# key-only login for sshd (macOS 13+ reads sshd_config.d)
+if [ -d /etc/ssh/sshd_config.d ] || sudo mkdir -p /etc/ssh/sshd_config.d; then
+  printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/050-sg_admin.conf >/dev/null
+fi
+sudo systemsetup -setremotelogin on >/dev/null 2>&1 || true   # may need Full Disk Access; fallback below
+if ! nc -z 127.0.0.1 22 2>/dev/null; then
+  sudo launchctl enable system/com.openssh.sshd 2>/dev/null
+  sudo launchctl load -w /System/Library/LaunchDaemons/ssh.plist 2>/dev/null
+fi
+if nc -z 127.0.0.1 22 2>/dev/null; then
+  sshok=yes
+else
+  sshok=no
+  warn "SSH не включился сам. Включи вручную: Системные настройки -> Основные -> Общий доступ -> «Удалённый вход» (Remote Login) -> вкл."
+fi
+
+echo
+printf '\033[32mГотово: %s  %s  (macOS %s, %s)\033[0m\n' "$name" "${ip:-нет IP}" "$(sw_vers -productVersion)" "$(uname -m)"
+printf '\033[32mSSH: ssh %s@%s   (порт 22 открыт: %s)\033[0m\n' "$USER" "${ip:-?}" "$sshok"
