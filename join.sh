@@ -21,6 +21,8 @@ die()  { printf '\033[31mОшибка: %s\033[0m\nЛог: %s\n' "$*" "$LOG"; exi
 
 [ "$(uname -s)" = Darwin ] || die "скрипт только для macOS"
 [ "$(id -u)" -ne 0 ] || die "запусти от обычного пользователя-админа, не через sudo"
+osmaj="$(sw_vers -productVersion | cut -d. -f1)"
+[ "$osmaj" -ge 11 ] || die "Tailscale требует macOS 11 или новее, здесь $(sw_vers -productVersion)"
 TTY=/dev/tty
 
 # --- machine name in the tailnet ---
@@ -44,7 +46,11 @@ if [ ! -x "$TS" ]; then
   pkg="$(mktemp "${TMPDIR:-/tmp}/tailscale.XXXXXX")"
   curl -fSL --progress-bar -o "$pkg" https://pkgs.tailscale.com/stable/Tailscale-latest-macos.pkg || die "не скачался Tailscale"
   say "Ставлю Tailscale"
-  sudo installer -pkg "$pkg" -target / >/dev/null || die "installer не справился"
+  if ! sudo installer -pkg "$pkg" -target / ; then
+    warn "Последние строки /var/log/install.log:"
+    grep -iE 'error|fail|tailscale' /var/log/install.log 2>/dev/null | tail -15
+    die "installer не справился (macOS $(sw_vers -productVersion), $(uname -m))"
+  fi
   rm -f "$pkg"
 fi
 open -a Tailscale
