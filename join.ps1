@@ -71,20 +71,36 @@ function Install-SgJoin {
         $ErrorActionPreference = 'Stop'
 
         # --- OpenSSH Server, tailnet only ---
-        $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
-        if ($cap.State -ne 'Installed') {
-            Say 'Ставлю OpenSSH Server (через Windows Update, 1-5 минут)'
-            Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+        # The Windows Update path (Add-WindowsCapability) can hang for an hour on some machines,
+        # so install Microsoft's Win32-OpenSSH MSI from GitHub first and use Windows Update only as a fallback.
+        if (-not (Get-Service sshd -ErrorAction SilentlyContinue)) {
+            try {
+                Say 'Ставлю OpenSSH Server (MSI Microsoft с GitHub, ~1 минута)'
+                $sshArch = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'ARM64' } else { 'Win64' }
+                $rel = Invoke-RestMethod 'https://api.github.com/repos/PowerShell/Win32-OpenSSH/releases/latest' -UseBasicParsing
+                $asset = $rel.assets | Where-Object name -like "OpenSSH-$sshArch-v*.msi" | Select-Object -First 1
+                if (-not $asset) { throw "нет MSI для $sshArch в релизе $($rel.tag_name)" }
+                $sshMsi = "$env:TEMP\$($asset.name)"
+                Invoke-WebRequest $asset.browser_download_url -OutFile $sshMsi -UseBasicParsing
+                $p = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$sshMsi`" /qn /norestart"
+                if ($p.ExitCode -notin 0, 3010) { throw "msiexec OpenSSH вернул $($p.ExitCode)" }
+            } catch {
+                Say "MSI не встал ($_). Ставлю через Windows Update (1-5 минут, бывает дольше)"
+                $cap = Get-WindowsCapability -Online | Where-Object Name -like 'OpenSSH.Server*' | Select-Object -First 1
+                Add-WindowsCapability -Online -Name $cap.Name | Out-Null
+            }
         }
         Set-Service sshd -StartupType Automatic
         Start-Service sshd
+        New-Item -Path 'HKLM:\SOFTWARE\OpenSSH' -Force -ErrorAction SilentlyContinue | Out-Null
         New-ItemProperty -Path 'HKLM:\SOFTWARE\OpenSSH' -Name DefaultShell -PropertyType String -Force `
             -Value "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" | Out-Null
         $akf = "$env:ProgramData\ssh\administrators_authorized_keys"
         Set-Content -Path $akf -Value $adminKeys -Encoding ascii
         icacls.exe $akf /inheritance:r /grant '*S-1-5-32-544:F' /grant '*S-1-5-18:F' | Out-Null
-        # the rule Windows creates allows any address: narrow it to the tailnet
-        Get-NetFirewallRule -Name 'OpenSSH-Server-In-TCP' -ErrorAction SilentlyContinue |
+        # the rule Windows / the MSI creates allows any address: narrow every inbound TCP 22 rule to the tailnet
+        Get-NetFirewallPortFilter -Protocol TCP -ErrorAction SilentlyContinue | Where-Object LocalPort -eq '22' |
+            Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object Direction -eq 'Inbound' |
             Set-NetFirewallRule -RemoteAddress 100.64.0.0/10
         if (-not (Get-NetFirewallRule -Name 'sg-ssh-tailnet' -ErrorAction SilentlyContinue)) {
             New-NetFirewallRule -Name 'sg-ssh-tailnet' -DisplayName 'sg_admin SSH (tailnet only)' -Direction Inbound `
